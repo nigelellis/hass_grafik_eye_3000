@@ -19,6 +19,11 @@ import re
 _LOGGER = logging.getLogger(__name__)
 
 POLLING_FREQ = 1.
+MAX_RECONNECT_DELAY = 30.
+
+
+class ProcessorError(Exception):
+    """Unexpected response from the GRX processor."""
 
 SCENES = {'0': 0, '1': 1,  '2': 2,  '3': 3,  '4': 4,
           '5': 5,  '6': 6,  '7': 7,  '8': 8,
@@ -51,7 +56,7 @@ class GrafikEye(Thread):
 
         self._running = False
         self._connect()
-        if self._tc == None:
+        if self._tc is None:
             raise ConnectionError(f"Couldn't connect to {host} {port}")
         self.start()
 
@@ -70,14 +75,26 @@ class GrafikEye(Thread):
                 raise ProcessorError("Login to processor failed!")
             # Get the system status on startup
             self.request_system_status()
-        except (BlockingIOError, ConnectionError, TimeoutError) as error:
-            pass
+            _LOGGER.info("Connected to GRX processor at %s:%s",
+                         self._host, self._port)
+        except (OSError, EOFError, ProcessorError) as error:
+            # OSError covers ConnectionError, TimeoutError, BlockingIOError
+            # and host-unreachable; EOFError is raised by telnetlib when the
+            # far end closes the socket.
+            _LOGGER.warning("GRX connect to %s:%s failed: %r",
+                            self._host, self._port, error)
+            if self._tc is not None:
+                try:
+                    self._tc.close()
+                except OSError:
+                    pass
+            self._tc = None
 
     def _send(self, command):
         _LOGGER.debug(f"send: {command}")
         try:
             self._tc.write(command.encode('ascii') + b'\r\n')
-        except (ConnectionError, AttributeError):
+        except (OSError, AttributeError):
             self._tc = None
             return False
 
@@ -93,28 +110,41 @@ class GrafikEye(Thread):
     def run(self):
         """Read and dispatch messages from the controller."""
         self._running = True
+        delay = POLLING_FREQ
+        all_return = re.compile(b"[^/r]+")
         while self._running:
-            if self._tc == None:
-                time.sleep(POLLING_FREQ)
-                self._connect()
-            else:
-                try:
-                    # Receive and process data
-                    all_return = re.compile(b"[^/r]+")
-                    port_listen = self._tc.expect([all_return])
-                    # print(port_listen)
-                    self._handle_response(port_listen[2].decode("ascii"))
-                except (ConnectionError, AttributeError):
-                    _LOGGER.warning("Lost connection.")
-                    self._tc = None
-                except UnicodeDecodeError:
-                    port_listen = ""
+            try:
+                if self._tc is None:
+                    time.sleep(delay)
+                    self._connect()
+                    if self._tc is None:
+                        delay = min(delay * 2, MAX_RECONNECT_DELAY)
+                    else:
+                        delay = POLLING_FREQ
+                    continue
+                # Receive and process data
+                port_listen = self._tc.expect([all_return])
+                self._handle_response(port_listen[2].decode("ascii"))
+            except UnicodeDecodeError:
+                continue
+            except (OSError, EOFError, AttributeError) as error:
+                if self._running:
+                    _LOGGER.warning("Lost connection to GRX: %r", error)
+                self._tc = None
+            except Exception:  # never let the reader thread die silently
+                _LOGGER.exception("Unexpected error in GRX reader thread")
+                self._tc = None
 
     def _handle_response(self, status):
         _LOGGER.debug(f"Raw: {status}")
         try:
             # Ignore empty/whitespace-only responses
             if not status.strip():
+                return
+
+            # Ignore button releases (lower-case echo of a press, e.g. "a2")
+            if re.fullmatch(r"\s*[a-x][0-9a-g]\s*", status):
+                _LOGGER.debug(f"Button release: {status.strip()}")
                 return
 
             # Ignore command acknowledgments (e.g., "~1 OK", "~2 OK")
@@ -126,7 +156,7 @@ class GrafikEye(Thread):
             error_regex = re.compile(r"~ERROR(.*)\n")
 
             # check for button press (upper case A-X for unit, 0-9A-G for scene) and ignore lower case echo
-            button_press_regex = re.compile(r"([A-X])([0-9A-F])\r\n")
+            button_press_regex = re.compile(r"([A-X])([0-9A-G])\r\n")
 
             button_press = button_press_regex.findall(status)
             status_string = status_regex.findall(status)
